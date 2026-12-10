@@ -11,7 +11,7 @@ Or manually:
 1. Go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories**
 2. Add `https://github.com/hle-world/ha-addon`
 3. Install **HomeLab Everywhere**
-4. Create an agent at [hle.world/dashboard](https://hle.world/dashboard) → **Agents → New** and copy its token
+4. Create an agent in the [dashboard](https://hle.world/dashboard/connections/agents) under **Connections → Agents → New** and copy its token
 5. Paste the token into the add-on **Configuration** tab as **agent_token** and start the add-on
 
 For detailed setup with screenshots, see the [full guide on hle.world/docs](https://hle.world/docs/integrations/home-assistant/).

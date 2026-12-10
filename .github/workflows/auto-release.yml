@@ -125,8 +125,3 @@ jobs:
             -f "client_payload[pr_title]=${PR_TITLE}" \
             -f "client_payload[pr_number]=${PR_NUMBER}" \
             -f "client_payload[pr_url]=${PR_URL}"
-
-      # The hle-webapp dispatch was removed alongside hle-webapp PR #42
-      # (rogue sync-hle-docker.yml) and hle-docker PR #71. hle-webapp is
-      # the source of truth for the frontend; ha-addon consumes via
-      # sync-frontend.yml, never the reverse.

@@ -3,8 +3,7 @@
 
 [claims]
 # User-facing text only: the READMEs, the add-on store page and the startup
-# script's messages. Not backend/ (synced from hle-webapp, legacy names are
-# legitimate there) and not CHANGELOG.md (history).
+# script's messages. Not CHANGELOG.md (history).
 include = ["README.md", "hle/README.md", "hle/DOCS.md", "hle/run.sh"]
 
 [[impact]]

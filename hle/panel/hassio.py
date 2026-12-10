@@ -60,8 +60,12 @@ def create_notification(
 
 
 def list_addons() -> list[dict]:
-    """Return the add-ons known to the Supervisor."""
-    data = _request("GET", "/addons")
+    """Return the add-ons known to the Supervisor.
+
+    ``hassio_role: homeassistant`` may read ``/supervisor/info`` but not the
+    bare ``/addons`` list, so the add-ons come from that endpoint instead.
+    """
+    data = _request("GET", "/supervisor/info")
     if isinstance(data, dict):
         addons = data.get("data", {}).get("addons", [])
         if isinstance(addons, list):

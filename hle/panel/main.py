@@ -325,12 +325,12 @@ async def api_addons():
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return HTMLResponse(_index_html())
+    return HTMLResponse(_index_html(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/index.html", response_class=HTMLResponse)
 async def index_file():
-    return HTMLResponse(_index_html())
+    return HTMLResponse(_index_html(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/favicon.ico")

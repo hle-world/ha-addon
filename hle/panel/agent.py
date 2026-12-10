@@ -7,8 +7,8 @@ the token is cleared.
 
 from __future__ import annotations
 
-import json
 import os
+import re
 import subprocess
 import threading
 from pathlib import Path
@@ -17,10 +17,15 @@ from typing import Any, Callable, Sequence
 from . import logs
 
 DEFAULT_COMMAND: tuple[str, ...] = ("hle", "agent", "run")
-DEFAULT_STATUS_COMMAND: tuple[str, ...] = ("hle", "agent", "status", "--json")
+DEFAULT_STATUS_COMMAND: tuple[str, ...] = ("hle", "agent", "status", "--ready")
 
 _STOP_WAIT = 5.0
 _STATUS_TIMEOUT = 10.0
+_REGISTRATION_LOG_LINES = 2000
+_REGISTRATION_RE = re.compile(
+    r"Agent registered: public_id=(?P<public_id>\S+) endpoints=(?P<endpoints>\d+)"
+)
+_NOT_READY_PREFIX = "not ready: "
 
 
 class AgentSupervisor:
@@ -127,11 +132,11 @@ class AgentSupervisor:
             return self._token
 
     def status(self) -> dict:
-        """Return the agent's status, from `hle agent status --json`."""
+        """Return the agent's status, from `hle agent status --ready`."""
         if not self.running:
             return {"status": "stopped", "running": False}
         data = self._read_status()
-        data.setdefault("status", "running")
+        data.update(self._read_registration())
         data["running"] = True
         return data
 
@@ -223,12 +228,21 @@ class AgentSupervisor:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
-            return {}
-        output = completed.stdout.strip()
-        if not output:
-            return {}
-        try:
-            data = json.loads(output)
-        except ValueError:
-            return {}
-        return data if isinstance(data, dict) else {}
+            return {"status": "running"}
+        if completed.returncode == 0:
+            return {"status": "connected"}
+        reason = completed.stderr.strip()
+        if reason.startswith(_NOT_READY_PREFIX):
+            reason = reason[len(_NOT_READY_PREFIX) :].strip()
+        return {"status": "reconnecting", "reason": reason}
+
+    def _read_registration(self) -> dict:
+        """Return ``public_id`` and ``endpoints`` from the last registration line."""
+        for line in reversed(logs.tail(self.log_path, _REGISTRATION_LOG_LINES)):
+            match = _REGISTRATION_RE.search(line)
+            if match:
+                return {
+                    "public_id": match.group("public_id"),
+                    "endpoints": int(match.group("endpoints")),
+                }
+        return {}

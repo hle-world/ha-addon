@@ -22,9 +22,10 @@ if [ -n "${AGENT_TOKEN}" ]; then
     exec hle agent run
 fi
 
-# No token. API-key mode was removed, so there is nothing local to start — an
-# old `api_key` in /data/hle_config.json is deliberately ignored. Log the setup
-# steps, then sleep forever: exiting would make the Supervisor restart-loop.
+# No token. The previous local mode was removed, so there is nothing local to
+# start — a leftover key in /data/hle_config.json is deliberately ignored. Log
+# the setup steps, then sleep forever: exiting would make the Supervisor
+# restart-loop.
 bashio::log.error "No agent token configured — the HLE add-on has nothing to run."
 bashio::log.error "Create an agent: hle.world → Dashboard → Agents → New, then copy its token."
 bashio::log.error "Paste the token into this add-on's Configuration → agent_token and restart."

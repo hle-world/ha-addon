@@ -2,9 +2,7 @@
 
 Expose Home Assistant and other homelab services to the internet via [HLE](https://hle.world) tunnels, with built-in SSO protection.
 
-Manage all your tunnels, access rules, and settings directly from the HA sidebar — no terminal required.
-
-![HLE Add-on panel](https://hle.world/assets/ha-addon-preview.png)
+This add-on runs the HLE agent. Create and manage every endpoint from the [hle.world dashboard](https://hle.world/dashboard) — no terminal required.
 
 ## Features
 
@@ -17,4 +15,4 @@ Manage all your tunnels, access rules, and settings directly from the HA sidebar
 ## Requirements
 
 - Home Assistant OS or Supervised installation
-- An HLE account and API key ([hle.world](https://hle.world))
+- An HLE account and an agent token ([hle.world](https://hle.world))

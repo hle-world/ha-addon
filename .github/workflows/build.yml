@@ -9,9 +9,6 @@ env:
   IMAGE: ghcr.io/hle-world/ha-addon
 
 jobs:
-  # Frontend is pre-built by hle-webapp and committed to hle/static/ via sync-webapp.yml.
-  # No Node.js build step needed — the Docker image just COPYs hle/static/.
-
   # ARM builds run on ARC (native ARM). ARC Kubernetes container mode requires
   # a container: field, so we use buildah with --storage-driver vfs --isolation chroot.
   build-arm:

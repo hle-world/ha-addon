@@ -1,34 +1,60 @@
 # HomeLab Everywhere — Add-on Documentation
 
-This add-on runs the HLE agent. Every endpoint is declared in the
+This add-on runs the HLE agent and a small **HLE** panel (Home Assistant
+sidebar). Every endpoint is declared in the
 [hle.world dashboard](https://hle.world/dashboard) and the agent converges
-within seconds, with no restart. Endpoints are created and edited in the
-dashboard.
+within seconds, with no add-on restart. Use the panel to set up the agent, check
+its status, and let the add-on configure Home Assistant's reverse-proxy
+settings. Creating and editing endpoints stays in the dashboard.
 
 ## Setup
 
 1. In the [dashboard](https://hle.world/dashboard/connections/agents), go to **Connections → Agents → New**
 2. Copy the `hle_…` key (a tunnel-scoped key, `hle_` + 32 hex) — it is shown only once in the New Agent dialog. Older `hlea_…` agent tokens keep working; no one needs to re-enrol. <!-- docs-guard: allow hlea-agent-token -->
-3. In the add-on's **Configuration** tab, paste it into **agent_token** and save
-4. Restart the add-on
+3. Open the **HLE** panel from the sidebar and paste the key into **Connect →
+   Save** (or paste it into **agent_token** on the add-on's **Configuration**
+   tab instead)
 
-With no **agent_token** the add-on logs these steps and stays idle instead of
-restarting in a loop. Any configuration left over from the previous local mode
-is ignored — there is no migration.
+With the panel, the agent starts as soon as the token is saved — no add-on
+restart. A token set in the **agent_token** option wins over one saved in the
+panel. Without any token the panel shows **Connect** and the agent stays idle.
 
 When adding endpoints for Home Assistant itself, point them at
-`http://homeassistant:8123` and apply the `trusted_proxies` prerequisite below.
+`http://homeassistant.local.hass.io:8123` and apply the `trusted_proxies`
+prerequisite below.
 
 ## Configuration
 
 | Option | Description |
 |--------|-------------|
-| `agent_token` | Agent token from the dashboard. `run.sh` runs `hle agent run` with it; without it the add-on logs the setup steps and sleeps. |
+| `agent_token` | Agent token from the dashboard. The panel runs `hle agent run` with it; without any token the agent stays idle and the panel shows **Connect**. |
+| `configure_home_assistant_proxy` | Default `true`. On start, set up Home Assistant's reverse-proxy settings (`use_x_forwarded_for` + `trusted_proxies`) in `configuration.yaml` and create a notification to restart Home Assistant. Set to `false` to manage `configuration.yaml` yourself. |
+
+## The panel
+
+Reached from the **HLE** sidebar entry, the panel has four sections:
+
+- **Connect** — paste the agent token and **Save** it to `/data/hle_config.json`
+  (mode `0600`). The token is never shown again; only a masked hint is. Shown
+  only while no token is set.
+- **Status** — the agent's state (running / connected / reconnecting / stopped),
+  its name and version, endpoint count and last connected time, a button to
+  restart it, and the last 200 lines of the agent log (auto-refreshing, with keys
+  and tokens redacted).
+- **Home Assistant access** — the result of the reverse-proxy check. When setup
+  is needed, **Apply** edits `configuration.yaml`; then **Restart Home Assistant**
+  calls the Supervisor to apply it. When `http:` is defined through an
+  `!include` or a package, the add-on cannot edit it — the panel shows the exact
+  snippet to paste.
+- **On this Home Assistant** — the started add-ons the agent can reach, with the
+  address the agent would use. Add each one from the agent's **Discovered** tab
+  in the dashboard.
 
 ## Exposing Home Assistant
 
-> **One-time prerequisite:** Home Assistant blocks requests from reverse proxies by default.
-> Before using the HA endpoint, add the following to your `configuration.yaml` and restart HA:
+> **Prerequisite:** Home Assistant blocks requests from reverse proxies by
+> default. The add-on sets this up for you unless
+> `configure_home_assistant_proxy` is `false`:
 >
 > ```yaml
 > http:
@@ -39,12 +65,14 @@ When adding endpoints for Home Assistant itself, point them at
 >
 > Use the add-on's own address with a `/32` prefix, not the whole hassio subnet.
 > Trusting the whole subnet would let any other add-on on the same Supervisor
-> spoof `X-Forwarded-For`.
+> spoof `X-Forwarded-For`. The panel edits this block for you; when `http:` comes
+> from an `!include` or a package it shows the snippet instead.
 >
-> This is required by every reverse proxy (Nginx, Traefik, Cloudflare Tunnel, etc.) — not specific to HLE.
+> This is required by every reverse proxy (Nginx, Traefik, Cloudflare Tunnel,
+> etc.) — not specific to HLE.
 
-Then add an endpoint in the dashboard pointing at `http://homeassistant:8123`
-with SSO enabled.
+Then add an endpoint in the dashboard pointing at
+`http://homeassistant.local.hass.io:8123` with SSO enabled.
 
 ## Exposing Other Services
 
@@ -59,11 +87,16 @@ from the dashboard.
 
 ## Security
 
-The add-on runs the HLE agent, which makes outbound connections to hle.world.
-It requests no Home Assistant Supervisor API access, and its only filesystem
-map is `/data`, the add-on's own files.
+The add-on runs the HLE agent as a child of the panel, which makes outbound
+connections to hle.world. The agent token is stored in `/data/hle_config.json`
+with owner-only permissions. The panel serves through Home Assistant ingress and
+refuses every peer except the Supervisor's ingress proxy. To configure the
+reverse proxy, the add-on maps Home Assistant's configuration folder
+(`homeassistant_config:rw`) and requests the least Supervisor role that can
+restart Core and list add-ons.
 
 ## Logs
 
-The agent's logs are shown at **Settings → Add-ons → HomeLab Everywhere → Log**
-in Home Assistant.
+The agent's log is shown in the panel under **Status**. It is also written to
+`/data/logs/agent.log`, and the panel's own output appears at **Settings →
+Add-ons → HomeLab Everywhere → Log** in Home Assistant.

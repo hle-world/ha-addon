@@ -1,0 +1,296 @@
+"""Home Assistant reverse-proxy setup for configuration.yaml (stdlib only).
+
+Home Assistant refuses requests that arrive through a reverse proxy unless the
+proxy address is trusted (``use_x_forwarded_for`` + ``trusted_proxies``).  The
+HLE agent forwards ``X-Forwarded-For``, so the add-on records exactly its own
+address in ``configuration.yaml``.  Trusting only that address keeps other
+add-ons on the hassio network from spoofing proxy headers.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import socket
+from pathlib import Path
+
+HA_HOST = "homeassistant.local.hass.io"
+HA_PORT = 8123
+
+# HA mounts its config folder at /homeassistant for the `homeassistant_config`
+# map; alternate layouts use /config.
+HA_CONFIG_PATHS = (
+    Path("/homeassistant/configuration.yaml"),
+    Path("/config/configuration.yaml"),
+)
+
+# Older versions trusted the whole hassio /23, which let any other add-on on
+# that network spoof X-Forwarded-For.  Entries this add-on writes carry a
+# marker so they can be refreshed when the container's IP changes.
+_LEGACY_TRUSTED_PROXY = "172.30.32.0/23"
+_HLE_PROXY_MARKER = "# Added by HLE addon"
+# Older versions that created the whole `http:` block wrote this comment above
+# it and left the single trusted_proxies entry unmarked.
+_LEGACY_BLOCK_HEADER = "# Added by HLE addon —"
+_BACKUP_SUFFIX = ".hle-backup"
+_TMP_SUFFIX = ".tmp"
+
+
+class ConfigError(Exception):
+    """configuration.yaml cannot be edited automatically."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
+def find_config() -> Path | None:
+    """Return the first existing HA configuration.yaml, or None."""
+    for path in HA_CONFIG_PATHS:
+        if path.exists():
+            return path
+    return None
+
+
+def detect_trusted_proxy() -> str | None:
+    """Return this add-on's own address as a single-host network.
+
+    For IPv4 that is e.g. ``172.30.32.5/32``.  Returns None when the address
+    cannot be determined.
+    """
+    try:
+        with socket.create_connection((HA_HOST, HA_PORT), timeout=2) as sock:
+            addon_ip = ipaddress.ip_address(sock.getsockname()[0])
+        return f"{addon_ip}/{addon_ip.max_prefixlen}"
+    except Exception:
+        return None
+
+
+def trusted_proxy_bounds(lines: list[str]) -> tuple[int, int] | None:
+    """Return the line range holding the trusted_proxies list entries."""
+    for i, line in enumerate(lines):
+        if re.match(r"[ \t]*trusted_proxies\s*:", line):
+            end = len(lines)
+            for j in range(i + 1, len(lines)):
+                stripped = lines[j].strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("-"):
+                    continue
+                end = j
+                break
+            return i + 1, end
+    return None
+
+
+def rewrite_trusted_proxies(text: str, current: str) -> str:
+    """Replace add-on-managed trusted_proxies entries with ``current``.
+
+    An entry counts as add-on-written only if it carries the
+    "Added by HLE addon" marker, or is the first, unmarked entry of the block
+    older versions created whole (recognised by its "Added by HLE addon —"
+    header comment).  Any other entry, including a hand-written
+    ``172.30.32.0/23`` that other proxy add-ons rely on, is never touched.
+    """
+    lines = text.splitlines(keepends=True)
+    bounds = trusted_proxy_bounds(lines)
+    if bounds is None:
+        return text
+    start, end = bounds
+    kept: list[str] = []
+    replaced = False
+    found_managed = False
+    first_entry = True
+    legacy_block = _LEGACY_BLOCK_HEADER in text
+    for line in lines[start:end]:
+        match = re.match(r"([ \t]*)-\s+(\S+)(.*)$", line)
+        managed = match is not None and (
+            _HLE_PROXY_MARKER in match.group(3)
+            or (first_entry and legacy_block and match.group(2).endswith("/23"))
+        )
+        if match is not None:
+            first_entry = False
+        if not managed:
+            kept.append(line)
+            continue
+        found_managed = True
+        if match.group(2) == current:
+            kept.append(line)
+            replaced = True
+        elif not replaced:
+            kept.append(f"{match.group(1)}- {current}  {_HLE_PROXY_MARKER}\n")
+            replaced = True
+    if not found_managed:
+        return text
+    return "".join(lines[:start] + kept + lines[end:])
+
+
+def snippet(current: str | None) -> str:
+    """The exact ``http:`` block to paste when the add-on cannot edit the file."""
+    address = current or "<the HLE add-on's IP>/32"
+    return (
+        "http:\n"
+        "  use_x_forwarded_for: true\n"
+        "  trusted_proxies:\n"
+        f"    - {address}  {_HLE_PROXY_MARKER}\n"
+    )
+
+
+def _http_include(text: str) -> str | None:
+    """Return the ``http:`` value when it is a YAML include tag."""
+    for line in text.splitlines():
+        match = re.match(r"^http\s*:\s*(!include\S*|!include_dir\S*)\s*(.*)$", line)
+        if match:
+            value = match.group(1)
+            extra = match.group(2).strip()
+            return f"{value} {extra}".strip()
+    return None
+
+
+def status(config_path: Path, current: str | None) -> dict:
+    """Report whether the reverse-proxy settings are present (no writes)."""
+    if not config_path.exists():
+        return {"status": "no_file", "subnet": current, "snippet": snippet(current)}
+    text = config_path.read_text(errors="replace")
+    if _http_include(text) is not None:
+        return {
+            "status": "http_include",
+            "subnet": current,
+            "snippet": snippet(current),
+        }
+    if "use_x_forwarded_for" in text:
+        if current and current in text:
+            return {"status": "configured", "subnet": current}
+        return {"status": "needs_setup", "subnet": current}
+    if re.search(r"^http\s*:", text, re.MULTILINE):
+        return {
+            "status": "http_no_forwarding",
+            "subnet": current,
+            "snippet": snippet(current),
+        }
+    return {"status": "not_configured", "subnet": current}
+
+
+def refresh(config_path: Path, current: str | None) -> bool:
+    """Refresh the managed trusted_proxies entry; True when the file changed."""
+    if current is None or not config_path.exists():
+        return False
+    text = config_path.read_text(errors="replace")
+    if "use_x_forwarded_for" not in text:
+        return False
+    updated = rewrite_trusted_proxies(text, current)
+    if re.search(
+        rf"^[ \t]*-\s+{re.escape(_LEGACY_TRUSTED_PROXY)}\s*$", updated, re.MULTILINE
+    ):
+        print(
+            f"[hle] WARNING: configuration.yaml trusts {_LEGACY_TRUSTED_PROXY} "
+            "as a reverse proxy; consider narrowing it, since every add-on on "
+            "that network can then spoof X-Forwarded-For.",
+            flush=True,
+        )
+    if updated == text:
+        return False
+    _write_atomic(config_path, updated)
+    return True
+
+
+def _insert_trusted_proxy(text: str, current: str) -> str:
+    """Add ``current`` to an existing, already-trusted trusted_proxies list."""
+    lines = text.splitlines(keepends=True)
+    tp_idx = None
+    for i, line in enumerate(lines):
+        if re.match(r"[ \t]*trusted_proxies\s*:", line):
+            tp_idx = i
+            break
+    if tp_idx is None:
+        raise ConfigError(
+            "no_trusted_proxies",
+            "Could not locate trusted_proxies in configuration.yaml.",
+        )
+    entry_indent = "    "
+    for i in range(tp_idx + 1, min(tp_idx + 10, len(lines))):
+        indent = re.match(r"([ \t]*)-\s+", lines[i])
+        if indent:
+            entry_indent = indent.group(1)
+            break
+    last_entry_idx = tp_idx
+    for i in range(tp_idx + 1, len(lines)):
+        stripped = lines[i].strip()
+        if re.match(r"-\s+", stripped):
+            last_entry_idx = i
+        elif stripped and not stripped.startswith("#"):
+            break
+    new_line = f"{entry_indent}- {current}  {_HLE_PROXY_MARKER}\n"
+    lines.insert(last_entry_idx + 1, new_line)
+    return "".join(lines)
+
+
+def apply(config_path: Path, current: str | None) -> dict:
+    """Add or refresh the reverse-proxy settings.
+
+    Returns ``{"status": ..., "subnet": ..., "changed": bool}``.  Raises
+    ConfigError when the file cannot be edited automatically.
+    """
+    if not config_path.exists():
+        raise ConfigError("no_file", "configuration.yaml not found")
+    if current is None:
+        raise ConfigError("no_ip", "Could not determine the add-on's IP address.")
+    text = config_path.read_text(errors="replace")
+    if _http_include(text) is not None:
+        raise ConfigError(
+            "http_include",
+            "http: is defined via an include; add the snippet manually.",
+        )
+    if "use_x_forwarded_for" in text:
+        if current in text:
+            return {"status": "already_configured", "subnet": current, "changed": False}
+        updated = rewrite_trusted_proxies(text, current)
+        if current not in updated:
+            updated = _insert_trusted_proxy(updated, current)
+        if updated == text:
+            return {
+                "status": "already_configured",
+                "subnet": current,
+                "changed": False,
+            }
+        _write_atomic(config_path, updated)
+        return {"status": "applied", "subnet": current, "changed": True}
+    if re.search(r"^http\s*:", text, re.MULTILINE):
+        raise ConfigError(
+            "http_no_forwarding",
+            "An 'http:' section already exists without use_x_forwarded_for.",
+        )
+    block = (
+        "\n# Added by HLE addon — required for tunnel reverse-proxy support\n"
+        "http:\n"
+        "  use_x_forwarded_for: true\n"
+        "  trusted_proxies:\n"
+        f"    - {current}  {_HLE_PROXY_MARKER}\n"
+    )
+    _write_atomic(config_path, text + block)
+    return {"status": "applied", "subnet": current, "changed": True}
+
+
+def _write_atomic(config_path: Path, text: str) -> None:
+    """Write ``text`` atomically, backing the original up once."""
+    backup = config_path.with_name(config_path.name + _BACKUP_SUFFIX)
+    if not backup.exists():
+        try:
+            backup.write_bytes(config_path.read_bytes())
+        except OSError:
+            pass
+    tmp = config_path.with_name(config_path.name + _TMP_SUFFIX)
+    tmp.write_text(text)
+    os.replace(tmp, config_path)
+
+
+def configure_on_startup(
+    config_path: Path | None, current: str | None, enabled: bool
+) -> dict:
+    """Apply the reverse-proxy settings on start when the option is on."""
+    if not enabled:
+        return {"status": "disabled", "subnet": current, "changed": False}
+    if config_path is None:
+        return {"status": "no_file", "subnet": current, "changed": False}
+    return apply(config_path, current)

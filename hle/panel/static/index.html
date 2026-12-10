@@ -197,7 +197,7 @@ function renderStatus(state) {
   pill.appendChild(label);
   text("agent-name", agent.agent_name || agent.name);
   text("agent-version", agent.version);
-  text("agent-endpoints", agent.endpoints_count !== undefined ? agent.endpoints_count : (Array.isArray(agent.endpoints) ? agent.endpoints.length : null));
+  text("agent-endpoints", agent.endpoints_count !== undefined ? agent.endpoints_count : (Array.isArray(agent.endpoints) ? agent.endpoints.length : agent.endpoints));
   text("agent-last", agent.last_connected || agent.last_connected_at);
   text("agent-token", state.token_set ? state.token_masked : "not set");
 }

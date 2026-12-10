@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 
 from panel.agent import AgentSupervisor
 
 TOKEN = "hle_token1234567890"
+
+CONNECTED = (sys.executable, "-c", "import sys; sys.exit(0)")
+RECONNECTING = (
+    sys.executable,
+    "-c",
+    "import sys; print('not ready: agent is reconnecting', file=sys.stderr); sys.exit(1)",
+)
+SLEEPING = (sys.executable, "-c", "import time; time.sleep(5)")
 
 
 class FakeProcess:
@@ -44,11 +53,19 @@ def _wait_for(predicate, timeout=2.0) -> bool:
     return predicate()
 
 
-def _supervisor(tmp_path, procs) -> AgentSupervisor:
+def _supervisor(
+    tmp_path, procs, status_command=None, status_timeout=None
+) -> AgentSupervisor:
     def fake_popen(command, **kwargs):
         process = FakeProcess()
         procs.append(process)
         return process
+
+    options = {}
+    if status_command is not None:
+        options["status_command"] = status_command
+    if status_timeout is not None:
+        options["status_timeout"] = status_timeout
 
     return AgentSupervisor(
         command=("true",),
@@ -56,6 +73,7 @@ def _supervisor(tmp_path, procs) -> AgentSupervisor:
         popen=fake_popen,
         backoff_start=0.01,
         backoff_max=0.02,
+        **options,
     )
 
 
@@ -121,5 +139,65 @@ def test_stops_on_token_delete(tmp_path) -> None:
         count = len(procs)
         time.sleep(0.05)
         assert len(procs) == count
+    finally:
+        supervisor.stop()
+
+
+def test_status_connected(tmp_path) -> None:
+    procs = []
+    supervisor = _supervisor(tmp_path, procs, status_command=CONNECTED)
+    supervisor.set_token(TOKEN)
+    supervisor.start()
+    try:
+        assert _wait_for(lambda: supervisor.running)
+        assert supervisor.status() == {"status": "connected", "running": True}
+    finally:
+        supervisor.stop()
+
+
+def test_status_reconnecting_strips_the_not_ready_prefix(tmp_path) -> None:
+    procs = []
+    supervisor = _supervisor(tmp_path, procs, status_command=RECONNECTING)
+    supervisor.set_token(TOKEN)
+    supervisor.start()
+    try:
+        assert _wait_for(lambda: supervisor.running)
+        status = supervisor.status()
+        assert status["status"] == "reconnecting"
+        assert status["running"] is True
+        assert status["reason"] == "agent is reconnecting"
+    finally:
+        supervisor.stop()
+
+
+def test_status_running_when_status_command_times_out(tmp_path) -> None:
+    procs = []
+    supervisor = _supervisor(
+        tmp_path, procs, status_command=SLEEPING, status_timeout=0.05
+    )
+    supervisor.set_token(TOKEN)
+    supervisor.start()
+    try:
+        assert _wait_for(lambda: supervisor.running)
+        assert supervisor.status() == {"status": "running", "running": True}
+    finally:
+        supervisor.stop()
+
+
+def test_status_parses_registration_from_the_last_log_line(tmp_path) -> None:
+    procs = []
+    supervisor = _supervisor(tmp_path, procs, status_command=CONNECTED)
+    supervisor.log_path.write_text(
+        "Agent registered: public_id=first endpoints=1\n"
+        "reconnecting\n"
+        "Agent registered: public_id=second endpoints=7\n"
+    )
+    supervisor.set_token(TOKEN)
+    supervisor.start()
+    try:
+        assert _wait_for(lambda: supervisor.running)
+        status = supervisor.status()
+        assert status["public_id"] == "second"
+        assert status["endpoints"] == 7
     finally:
         supervisor.stop()

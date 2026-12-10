@@ -142,10 +142,7 @@ def test_startup_migrates_block_written_by_older_version(tmp_path) -> None:
 
 def test_handwritten_legacy_subnet_is_kept_with_warning(tmp_path, capsys) -> None:
     original = (
-        "http:\n"
-        "  use_x_forwarded_for: true\n"
-        "  trusted_proxies:\n"
-        "    - 172.30.32.0/23\n"
+        "http:\n  use_x_forwarded_for: true\n  trusted_proxies:\n    - 172.30.32.0/23\n"
     )
     config = _config(tmp_path, original)
 
@@ -195,14 +192,73 @@ def test_http_include_is_untouched(tmp_path) -> None:
     assert config.read_text() == original
 
 
-def test_http_section_without_forwarding_reports_manual(tmp_path) -> None:
-    config = _config(tmp_path, "http:\n  server_port: 8123\n")
+IP = "172.30.32.42/32"
 
-    state = ha_proxy.status(config, "172.30.32.42/32")
-    assert state["status"] == "http_no_forwarding"
-    assert "use_x_forwarded_for" in state["snippet"]
+
+def test_existing_http_block_gets_the_settings_and_keeps_its_keys(tmp_path) -> None:
+    original = (
+        "default_config:\n\n"
+        "http:\n"
+        "  # certs from the Let's Encrypt add-on\n"
+        "  ssl_certificate: /ssl/fullchain.pem\n"
+        "  ssl_key: /ssl/privkey.pem\n\n"
+        "automation: !include automations.yaml\n"
+    )
+    config = _config(tmp_path, original)
+
+    assert ha_proxy.status(config, IP)["status"] == "needs_setup"
+    assert ha_proxy.apply(config, IP)["changed"] is True
+    text = config.read_text()
+    assert "  use_x_forwarded_for: true  # Added by HLE addon\n" in text
+    assert f"  trusted_proxies:\n    - {IP}  # Added by HLE addon\n" in text
+    # The user's lines survive byte for byte, in order.
+    for line in original.splitlines(keepends=True):
+        assert line in text
+    assert ha_proxy.status(config, IP)["status"] == "configured"
+    assert ha_proxy.apply(config, IP)["changed"] is False
+
+
+def test_forwarding_turned_off_is_turned_on(tmp_path) -> None:
+    config = _config(
+        tmp_path,
+        "http:\n  use_x_forwarded_for: false\n  trusted_proxies:\n    - 10.0.0.2\n",
+    )
+
+    ha_proxy.apply(config, IP)
+    text = config.read_text()
+    assert "use_x_forwarded_for: false" not in text
+    assert "  use_x_forwarded_for: true  # Added by HLE addon\n" in text
+    assert "    - 10.0.0.2\n" in text
+    assert ha_proxy.status(config, IP)["status"] == "configured"
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [("10.0.0.2", ["10.0.0.2"]), ("[10.0.0.2, '10.0.0.3']", ["10.0.0.2", "10.0.0.3"])],
+)
+def test_inline_trusted_proxies_become_a_block_list(tmp_path, value, kept) -> None:
+    config = _config(
+        tmp_path, f"http:\n  use_x_forwarded_for: true\n  trusted_proxies: {value}\n"
+    )
+
+    ha_proxy.apply(config, IP)
+    expected = "".join(f"    - {item}\n" for item in kept)
+    assert (
+        f"  trusted_proxies:\n{expected}    - {IP}  # Added by HLE addon\n"
+        in config.read_text()
+    )
+
+
+def test_unsupported_trusted_proxies_shape_is_left_for_the_user(tmp_path) -> None:
+    original = (
+        "http:\n  use_x_forwarded_for: true\n  trusted_proxies: !secret proxies\n"
+    )
+    config = _config(tmp_path, original)
+
+    assert ha_proxy.status(config, IP)["status"] == "trusted_proxies_shape"
     with pytest.raises(ha_proxy.ConfigError):
-        ha_proxy.apply(config, "172.30.32.42/32")
+        ha_proxy.apply(config, IP)
+    assert config.read_text() == original
 
 
 def test_missing_file_reports_not_touched(tmp_path) -> None:

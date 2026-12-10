@@ -148,28 +148,146 @@ def _http_include(text: str) -> str | None:
     return None
 
 
+_HTTP_KEY_RE = re.compile(r"^http\s*:\s*(#.*)?$")
+_XFF_RE = re.compile(r"^([ \t]+)use_x_forwarded_for\s*:\s*(\S*)")
+_TP_RE = re.compile(r"^([ \t]+)trusted_proxies\s*:\s*(.*?)\s*(#.*)?$")
+
+
+def _http_block(lines: list[str]) -> tuple[int, int] | None:
+    """Return (index of the top-level ``http:`` line, end of its block)."""
+    for i, line in enumerate(lines):
+        if _HTTP_KEY_RE.match(line.rstrip("\n")):
+            end = len(lines)
+            for j in range(i + 1, len(lines)):
+                raw = lines[j]
+                if (
+                    raw.strip()
+                    and not raw[0].isspace()
+                    and not raw.lstrip().startswith("#")
+                ):
+                    end = j
+                    break
+            return i, end
+    return None
+
+
+def _child_indent(lines: list[str], start: int, end: int) -> str:
+    """Indentation of the http block's keys (two spaces when it is empty)."""
+    for line in lines[start + 1 : end]:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return line[: len(line) - len(line.lstrip())]
+    return "  "
+
+
+def _inline_items(value: str) -> list[str] | None:
+    """Items of a scalar or simple flow-list ``trusted_proxies`` value."""
+    if not value:
+        return []
+    if value.startswith("["):
+        if not value.endswith("]") or value.count("[") != 1 or value.count("]") != 1:
+            return None
+        inner = value[1:-1]
+        items = [item.strip().strip("'\"") for item in inner.split(",")]
+        return [item for item in items if item]
+    if value.startswith(("{", "&", "*", "!", "|", ">")):
+        return None
+    return [value.strip("'\"")]
+
+
+def render(text: str, current: str) -> str:
+    """Return ``text`` with the reverse-proxy settings in place.
+
+    Pure: no I/O. The result equals ``text`` when nothing needs to change, so
+    ``status`` and ``apply`` cannot disagree. Lines outside the ones this
+    function adds or rewrites are kept byte for byte. Raises ConfigError when
+    the file cannot be edited safely (``http:`` comes from an include, or
+    ``trusted_proxies`` has a shape this editor does not rewrite).
+    """
+    if _http_include(text) is not None:
+        raise ConfigError(
+            "http_include", "http: is defined via an include; add the snippet manually."
+        )
+
+    if not text.endswith("\n") and text:
+        text_nl = text + "\n"
+    else:
+        text_nl = text
+    lines = text_nl.splitlines(keepends=True)
+    block = _http_block(lines)
+    if block is None:
+        return text_nl + (
+            "\n# Added by HLE addon — required for tunnel reverse-proxy support\n"
+            "http:\n"
+            "  use_x_forwarded_for: true\n"
+            "  trusted_proxies:\n"
+            f"    - {current}  {_HLE_PROXY_MARKER}\n"
+        )
+
+    start, end = block
+    indent = _child_indent(lines, start, end)
+
+    # 1. use_x_forwarded_for must be true.
+    xff_idx = next((i for i in range(start + 1, end) if _XFF_RE.match(lines[i])), None)
+    if xff_idx is None:
+        lines.insert(
+            start + 1, f"{indent}use_x_forwarded_for: true  {_HLE_PROXY_MARKER}\n"
+        )
+        end += 1
+    else:
+        value = _XFF_RE.match(lines[xff_idx]).group(2).lower()  # type: ignore[union-attr]
+        if value not in ("true", "yes", "on"):
+            lines[xff_idx] = f"{indent}use_x_forwarded_for: true  {_HLE_PROXY_MARKER}\n"
+
+    # 2. trusted_proxies must list this add-on.
+    tp_idx = next((i for i in range(start + 1, end) if _TP_RE.match(lines[i])), None)
+    if tp_idx is None:
+        insert_at = end
+        while insert_at > start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines[insert_at:insert_at] = [
+            f"{indent}trusted_proxies:\n",
+            f"{indent}  - {current}  {_HLE_PROXY_MARKER}\n",
+        ]
+        return "".join(lines)
+
+    match = _TP_RE.match(lines[tp_idx])
+    assert match is not None
+    value = match.group(2)
+    if value:
+        # A scalar or flow list: rewrite as a block list, entries kept in order.
+        items = _inline_items(value)
+        if items is None:
+            raise ConfigError(
+                "trusted_proxies_shape",
+                "trusted_proxies has a form the add-on does not rewrite; add the entry manually.",
+            )
+        tp_indent = match.group(1)
+        entries = [f"{tp_indent}  - {item}\n" for item in items if item != current]
+        entries.append(f"{tp_indent}  - {current}  {_HLE_PROXY_MARKER}\n")
+        lines[tp_idx : tp_idx + 1] = [f"{tp_indent}trusted_proxies:\n", *entries]
+        return "".join(lines)
+
+    updated = rewrite_trusted_proxies("".join(lines), current)
+    if not re.search(rf"^[ \t]*-\s+{re.escape(current)}(\s|$)", updated, re.MULTILINE):
+        updated = _insert_trusted_proxy(updated, current)
+    return updated
+
+
 def status(config_path: Path, current: str | None) -> dict:
     """Report whether the reverse-proxy settings are present (no writes)."""
     if not config_path.exists():
         return {"status": "no_file", "subnet": current, "snippet": snippet(current)}
     text = config_path.read_text(errors="replace")
-    if _http_include(text) is not None:
-        return {
-            "status": "http_include",
-            "subnet": current,
-            "snippet": snippet(current),
-        }
-    if "use_x_forwarded_for" in text:
-        if current and current in text:
-            return {"status": "configured", "subnet": current}
-        return {"status": "needs_setup", "subnet": current}
-    if re.search(r"^http\s*:", text, re.MULTILINE):
-        return {
-            "status": "http_no_forwarding",
-            "subnet": current,
-            "snippet": snippet(current),
-        }
-    return {"status": "not_configured", "subnet": current}
+    if current is None:
+        return {"status": "no_ip", "subnet": None, "snippet": snippet(None)}
+    try:
+        rendered = render(text, current)
+    except ConfigError as exc:
+        return {"status": exc.code, "subnet": current, "snippet": snippet(current)}
+    if rendered == text or rendered == text + "\n":
+        return {"status": "configured", "subnet": current}
+    return {"status": "needs_setup", "subnet": current}
 
 
 def refresh(config_path: Path, current: str | None) -> bool:
@@ -237,38 +355,10 @@ def apply(config_path: Path, current: str | None) -> dict:
     if current is None:
         raise ConfigError("no_ip", "Could not determine the add-on's IP address.")
     text = config_path.read_text(errors="replace")
-    if _http_include(text) is not None:
-        raise ConfigError(
-            "http_include",
-            "http: is defined via an include; add the snippet manually.",
-        )
-    if "use_x_forwarded_for" in text:
-        if current in text:
-            return {"status": "already_configured", "subnet": current, "changed": False}
-        updated = rewrite_trusted_proxies(text, current)
-        if current not in updated:
-            updated = _insert_trusted_proxy(updated, current)
-        if updated == text:
-            return {
-                "status": "already_configured",
-                "subnet": current,
-                "changed": False,
-            }
-        _write_atomic(config_path, updated)
-        return {"status": "applied", "subnet": current, "changed": True}
-    if re.search(r"^http\s*:", text, re.MULTILINE):
-        raise ConfigError(
-            "http_no_forwarding",
-            "An 'http:' section already exists without use_x_forwarded_for.",
-        )
-    block = (
-        "\n# Added by HLE addon — required for tunnel reverse-proxy support\n"
-        "http:\n"
-        "  use_x_forwarded_for: true\n"
-        "  trusted_proxies:\n"
-        f"    - {current}  {_HLE_PROXY_MARKER}\n"
-    )
-    _write_atomic(config_path, text + block)
+    updated = render(text, current)
+    if updated == text or updated == text + "\n":
+        return {"status": "already_configured", "subnet": current, "changed": False}
+    _write_atomic(config_path, updated)
     return {"status": "applied", "subnet": current, "changed": True}
 
 

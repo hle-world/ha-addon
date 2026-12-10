@@ -69,6 +69,14 @@ def list_addons() -> list[dict]:
     return []
 
 
+def self_slug() -> str:
+    """This add-on's own slug, or "" when the Supervisor cannot say."""
+    try:
+        return str(addon_info("self").get("slug") or "")
+    except HassioError:
+        return ""
+
+
 def addon_info(slug: str) -> dict:
     """Return the Supervisor's info for one add-on, or an empty dict."""
     data = _request("GET", f"/addons/{slug}/info")

@@ -9,6 +9,7 @@ themselves are declared in the hle.world dashboard, not here.
 from __future__ import annotations
 
 import asyncio
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -137,17 +138,60 @@ def _exposed_addresses() -> set[str]:
     return exposed
 
 
+_WEBUI_PORT_RE = re.compile(r"\[PORT:(\d+)\]")
+_WEBUI_LITERAL_PORT_RE = re.compile(r"^[a-z]+://[^/:]+:(\d+)", re.IGNORECASE)
+
+
+def _web_port(info: dict) -> int | None:
+    """Container-side web port, chosen like hle-client's HomeAssistantProvider.
+
+    The ``webui`` template's ``[PORT:n]`` first, then the first TCP key of
+    ``network``, then ``ingress_port`` last: many add-ons accept their ingress
+    port only from the Supervisor's ingress proxy.
+    """
+    webui = info.get("webui")
+    if isinstance(webui, str) and webui:
+        match = _WEBUI_PORT_RE.search(webui) or _WEBUI_LITERAL_PORT_RE.match(webui)
+        if match:
+            return int(match.group(1))
+    network = info.get("network")
+    if isinstance(network, dict):
+        for key in network:
+            port, _, proto = str(key).partition("/")
+            if proto and proto.lower() != "tcp":
+                continue
+            if port.isdigit():
+                return int(port)
+    ingress_port = info.get("ingress_port")
+    if (
+        info.get("ingress")
+        and isinstance(ingress_port, int)
+        and not isinstance(ingress_port, bool)
+    ):
+        return ingress_port
+    return None
+
+
 def _reachable_addons() -> list[dict]:
     exposed = _exposed_addresses()
     reachable: list[dict] = []
+    self_slug = hassio.self_slug()
     for addon in hassio.list_addons():
         if addon.get("state") != "started":
             continue
         slug = str(addon.get("slug") or "")
-        info = hassio.addon_info(slug) if slug else {}
-        host = str(info.get("hostname") or slug)
-        port = info.get("ingress_port")
-        address = f"http://{host}" + (f":{port}" if port else "")
+        if not slug or slug == self_slug:
+            continue
+        try:
+            info = hassio.addon_info(slug)
+        except hassio.HassioError:
+            # One add-on whose info fails must not hide the rest.
+            continue
+        port = _web_port(info)
+        if port is None:
+            continue
+        host = str(info.get("hostname") or slug.replace("_", "-"))
+        address = f"http://{host}:{port}"
         reachable.append(
             {
                 "slug": slug,

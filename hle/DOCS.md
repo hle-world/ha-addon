@@ -2,8 +2,8 @@
 
 This add-on runs the HLE agent. Every endpoint is declared in the
 [hle.world dashboard](https://hle.world/dashboard) and the agent converges
-within seconds, with no restart. There is no local panel — endpoints are
-created and edited in the dashboard.
+within seconds, with no restart. Endpoints are created and edited in the
+dashboard.
 
 ## Setup
 

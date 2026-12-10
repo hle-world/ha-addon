@@ -3,32 +3,24 @@
 export HLE_DATA_DIR="/data"
 mkdir -p /data/logs
 
-# The add-on is agent-only: every endpoint is declared in the hle.world
-# dashboard rather than in this add-on. The agent token comes from the
-# `agent_token` option (Configuration tab) or, for older installs, from
-# `agent_token` in /data/hle_config.json.
+# The panel is the add-on's main process. It serves the ingress UI and
+# supervises `hle agent run`: the agent token comes from the `agent_token`
+# option (Configuration tab) or from the token saved in the panel
+# (/data/hle_config.json); the option wins.
 AGENT_TOKEN="$(bashio::config 'agent_token')"
-if bashio::var.is_empty "${AGENT_TOKEN}" || [ "${AGENT_TOKEN}" = "null" ]; then
-    AGENT_TOKEN=""
-    if [ -f /data/hle_config.json ]; then
-        AGENT_TOKEN=$(python3 -c "import json; print(json.load(open('/data/hle_config.json')).get('agent_token',''))" 2>/dev/null || echo "")
-    fi
-fi
-
-if [ -n "${AGENT_TOKEN}" ]; then
+if [ -n "${AGENT_TOKEN}" ] && [ "${AGENT_TOKEN}" != "null" ]; then
     export HLE_AGENT_TOKEN="${AGENT_TOKEN}"
-    bashio::log.info "Starting HLE agent — endpoints are managed from the dashboard."
-    # The Supervisor restarts the add-on if this exits, so no local supervisor.
-    exec hle agent run
 fi
 
-# No token. The previous local mode was removed, so there is nothing local to
-# start — a leftover key in /data/hle_config.json is deliberately ignored. Log
-# the setup steps, then sleep forever: exiting would make the Supervisor
-# restart-loop.
-bashio::log.error "No agent token configured — the HLE add-on has nothing to run."
-bashio::log.error "Create an agent: https://hle.world/dashboard/connections/agents → New, then copy its token."
-bashio::log.error "Paste the token into this add-on's Configuration → agent_token and restart."
-bashio::log.error "Waiting; no endpoints are served until a token is set."
+# Set up Home Assistant's reverse-proxy settings on start unless disabled.
+export HLE_CONFIGURE_HA_PROXY="$(bashio::config 'configure_home_assistant_proxy')"
 
-exec sleep infinity
+bashio::log.info "Starting the HLE panel — set up the agent at the HLE sidebar panel or in Configuration."
+# Listen on the hassio network because ingress connects over it; the panel
+# refuses every peer except the Supervisor's ingress proxy. Proxy headers are
+# ignored so a forwarded-for header cannot impersonate that address.
+exec python3 -m uvicorn panel.main:app \
+    --host 0.0.0.0 \
+    --port 8099 \
+    --app-dir /app \
+    --no-proxy-headers

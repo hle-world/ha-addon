@@ -13,17 +13,31 @@ startup: application
 boot: auto
 init: false
 
-# Agent-only: every endpoint is declared in the hle.world dashboard, so there is
-# no sidebar panel and no ingress. The agent token is the only option.
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:tunnel
+panel_title: HLE
+
+# The panel (the add-on's web UI, reached through ingress) sets up the agent and
+# Home Assistant's reverse-proxy settings. Endpoints themselves are declared in
+# the hle.world dashboard, so there is no tunnel management here.
 options:
   agent_token: ""
+  configure_home_assistant_proxy: true
 schema:
   agent_token: "password?"
+  configure_home_assistant_proxy: "bool?"
 
-# `data` holds the agent's config and logs. Home Assistant's configuration
-# folder is no longer mapped: the local backend that wrote the reverse-proxy
-# snippet has been removed.
+# `data` holds the agent config and logs. `homeassistant_config:rw` mounts
+# Home Assistant's configuration folder (at /homeassistant) so the panel can
+# read and update the reverse-proxy settings in configuration.yaml.
 map:
   - data
+  - homeassistant_config:rw
+
+# `homeassistant` is the least role that can restart Core and list add-ons.
+hassio_api: true
+hassio_role: homeassistant
+homeassistant_api: true
 
 image: "ghcr.io/hle-world/ha-addon"

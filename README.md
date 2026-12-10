@@ -12,7 +12,10 @@ Or manually:
 2. Add `https://github.com/hle-world/ha-addon`
 3. Install **HomeLab Everywhere**
 4. Create an agent in the [dashboard](https://hle.world/dashboard/connections/agents) under **Connections → Agents → New** and copy its token
-5. Paste the token into the add-on **Configuration** tab as **agent_token** and start the add-on
+5. Open the **HLE** panel from the sidebar and paste the token into **Connect → Save** (or paste it into the add-on **Configuration** tab as **agent_token** and start the add-on)
+
+The add-on also configures Home Assistant's reverse-proxy settings on start; the
+panel shows the status and offers to restart Home Assistant when needed.
 
 For detailed setup with screenshots, see the [full guide on hle.world/docs](https://hle.world/docs/integrations/home-assistant/).
 

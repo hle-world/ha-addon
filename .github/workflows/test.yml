@@ -1,0 +1,55 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'hle/panel/**'
+      - 'hle/tests/**'
+      - 'hle/Dockerfile'
+      - '.github/workflows/test.yml'
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-panel:
+    name: Lint panel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install ruff
+        # Pinned so a new ruff default rule cannot turn a green build red.
+        run: pip install ruff==0.15.9
+
+      - name: Lint
+        run: ruff check hle/panel/ hle/tests/
+
+      - name: Check formatting
+        run: ruff format --check hle/panel/ hle/tests/
+
+  unit-tests:
+    name: Panel unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install deps
+        run: pip install fastapi httpx pytest
+
+      - name: Test
+        working-directory: hle
+        # python -m puts hle/ on sys.path so tests import panel.* as the
+        # container does (app-dir /app).
+        run: python -m pytest tests -q

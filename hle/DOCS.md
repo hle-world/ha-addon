@@ -38,17 +38,21 @@ Reached from the **HLE** sidebar entry, the panel has four sections:
   (mode `0600`). The token is never shown again; only a masked hint is. Shown
   only while no token is set.
 - **Status** — the agent's state (running / connected / reconnecting / stopped),
-  its name and version, endpoint count and last connected time, a button to
+  its public id and version, endpoint count and last connected time, a button to
   restart it, and the last 200 lines of the agent log (auto-refreshing, with keys
-  and tokens redacted).
+  and tokens redacted). When the running agent serves live stats, a **Live** row
+  shows request and transfer rates and the active stream count; older agents
+  simply omit it.
 - **Home Assistant access** — the result of the reverse-proxy check. When setup
   is needed, **Apply** edits `configuration.yaml`; then **Restart Home Assistant**
-  calls the Supervisor to apply it. When `http:` is defined through an
+  calls the Supervisor to apply it. The restart notice clears itself once Home
+  Assistant is running the new settings, so a restart from anywhere counts.
+  When `http:` is defined through an
   `!include` or a package, the add-on cannot edit it — the panel shows the exact
   snippet to paste.
 - **On this Home Assistant** — the started add-ons the agent can reach, with the
-  address the agent would use. Add each one from the agent's **Discovered** tab
-  in the dashboard.
+  address the agent would use and an **Expose** link to that add-on on the
+  dashboard's **Discovered** tab (**Open** once it is exposed).
 
 ## Exposing Home Assistant
 

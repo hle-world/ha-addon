@@ -64,7 +64,8 @@ def test_lists_reachable_addons_with_working_addresses(supervisor) -> None:
     }
     # webui's [PORT:8096] wins over the ingress port.
     assert rows["a0d7b954_jellyfin"]["address"] == "http://a0d7b954-jellyfin:8096"
-    assert rows["core_mosquitto"]["address"] == "http://core-mosquitto:1883"
+    # A non-HTTP port from the `network` fallback is not a web UI.
+    assert rows["core_mosquitto"]["address"] == "tcp://core-mosquitto:1883"
     assert rows["core_ingress_only"]["address"] == "http://core-ingress-only:8099"
     # No hostname: the slug with dashes, as the Supervisor names add-on hosts.
     assert rows["local_node_red"]["address"] == "http://local-node-red:1880"

@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+from . import hassio
+
 DATA_DIR = Path(os.environ.get("HLE_DATA_DIR", "/data"))
 CONFIG_FILE = DATA_DIR / "hle_config.json"
 OPTIONS_FILE = DATA_DIR / "options.json"
@@ -13,8 +15,31 @@ LOG_DIR = DATA_DIR / "logs"
 AGENT_LOG = LOG_DIR / "agent.log"
 RESTART_SENTINEL = DATA_DIR / "restart_needed"
 
-# Keep in sync with `version:` in hle/config.yaml.
-ADDON_VERSION = "2612.2.0"
+# Container tmpfs, never /data: stats are rewritten constantly and must not
+# wear the flash.
+STATS_SOCKET = Path("/tmp/hle-agent-stats.sock")
+
+_addon_version: str | None = None
+
+
+def addon_version() -> str:
+    """The installed add-on version, cached for the process lifetime.
+
+    The Supervisor knows what is installed; the image's ``BUILD_VERSION`` build
+    arg is only the fallback (an add-on update restarts the panel anyway).
+    """
+    global _addon_version
+    if _addon_version is None:
+        _addon_version = _detect_version()
+    return _addon_version
+
+
+def _detect_version() -> str:
+    try:
+        version = str(hassio.addon_info("self").get("version") or "").strip()
+    except hassio.HassioError:
+        version = ""
+    return version or os.environ.get("HLE_ADDON_VERSION", "").strip() or "unknown"
 
 
 def _read_json(path: Path) -> dict:

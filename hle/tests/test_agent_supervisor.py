@@ -150,7 +150,10 @@ def test_status_connected(tmp_path) -> None:
     supervisor.start()
     try:
         assert _wait_for(lambda: supervisor.running)
-        assert supervisor.status() == {"status": "connected", "running": True}
+        status = supervisor.status()
+        assert status["status"] == "connected"
+        assert status["running"] is True
+        assert "version" in status
     finally:
         supervisor.stop()
 
@@ -179,7 +182,49 @@ def test_status_running_when_status_command_times_out(tmp_path) -> None:
     supervisor.start()
     try:
         assert _wait_for(lambda: supervisor.running)
-        assert supervisor.status() == {"status": "running", "running": True}
+        status = supervisor.status()
+        assert status["status"] == "running"
+        assert status["running"] is True
+        assert status["last_connected"] is None
+    finally:
+        supervisor.stop()
+
+
+def _status_command(marker) -> tuple[str, ...]:
+    return (
+        sys.executable,
+        "-c",
+        "import pathlib, sys; sys.exit(0 if pathlib.Path(sys.argv[1]).exists() else 1)",
+        str(marker),
+    )
+
+
+def test_status_includes_version_before_connecting(tmp_path) -> None:
+    supervisor = _supervisor(tmp_path, [])
+
+    status = supervisor.status()
+
+    assert status["running"] is False
+    assert "version" in status
+    assert status["last_connected"] is None
+
+
+def test_last_connected_is_set_on_the_first_connected_status(tmp_path) -> None:
+    procs = []
+    marker = tmp_path / "connected"
+    supervisor = _supervisor(tmp_path, procs, status_command=_status_command(marker))
+    supervisor.set_token(TOKEN)
+    supervisor.start()
+    try:
+        assert _wait_for(lambda: supervisor.running)
+        assert supervisor.status()["last_connected"] is None
+
+        marker.write_text("1")
+        connected = supervisor.status()
+        assert connected["status"] == "connected"
+        assert connected["last_connected"] is not None
+        # Later connected polls keep the first timestamp.
+        assert supervisor.status()["last_connected"] == connected["last_connected"]
     finally:
         supervisor.stop()
 

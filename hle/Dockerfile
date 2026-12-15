@@ -9,7 +9,7 @@ ENV HLE_ADDON_VERSION=$BUILD_VERSION
 # The panel reports the installed client version, which importlib.metadata reads
 # from hle-client's metadata, so keep that dist-info while dropping the rest.
 RUN pip3 install --no-cache-dir \
-        hle-client==2612.5 \
+        hle-client==2612.6 \
         fastapi \
         httpx \
         uvicorn \

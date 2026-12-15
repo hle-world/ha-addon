@@ -10,9 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
+import time
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
@@ -33,6 +38,19 @@ _ALLOWED_PEERS = frozenset({INGRESS_PROXY_IP, "127.0.0.1", "::1"})
 
 HA_ENDPOINT = f"http://{ha_proxy.HA_HOST}:{ha_proxy.HA_PORT}"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# A proxy address Home Assistant must reject until the new trusted_proxies is
+# live: TEST-NET-3, never a real client.
+PROBE_FORWARDED_FOR = "203.0.113.7"
+PROBE_TIMEOUT = 3.0
+PROBE_INTERVAL = 30.0
+_probe_lock = threading.Lock()
+_probe_at: float | None = None
+_probe_result: bool | None = None
+
+# Ports that are never a web UI, so the panel does not pretend they are.
+NON_HTTP_PORTS = frozenset({22, 139, 445, 53, 1883, 8883, 3306, 5432, 6379})
+LIVE_TIMEOUT = 1.0
 
 
 @asynccontextmanager
@@ -100,6 +118,36 @@ def configure_proxy_on_startup() -> dict:
     return result
 
 
+def _probe_trusted_proxy() -> bool | None:
+    """Whether Home Assistant accepts the forwarded header yet.
+
+    A 400 means it still treats the request as untrusted (the new
+    ``trusted_proxies`` is not live); a 200 means the restart took effect.
+    Anything else is unknown and leaves the sentinel alone.
+    """
+    request = urllib.request.Request(f"{HA_ENDPOINT}/manifest.json")
+    request.add_header("X-Forwarded-For", PROBE_FORWARDED_FOR)
+    try:
+        with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT) as response:
+            return response.status == 200
+    except urllib.error.HTTPError as exc:
+        return False if exc.code == 400 else None
+    except Exception:
+        return None
+
+
+def _proxy_live() -> bool:
+    """``_probe_trusted_proxy`` cached for ``PROBE_INTERVAL`` seconds."""
+    global _probe_at, _probe_result
+    now = time.monotonic()
+    with _probe_lock:
+        if _probe_at is not None and now - _probe_at < PROBE_INTERVAL:
+            return _probe_result is True
+        _probe_result = _probe_trusted_proxy()
+        _probe_at = now
+        return _probe_result is True
+
+
 def _proxy_state() -> dict:
     config_path = ha_proxy.find_config()
     current = ha_proxy.detect_trusted_proxy() if config_path else None
@@ -112,6 +160,10 @@ def _proxy_state() -> dict:
             state = {"status": "no_file", "subnet": current}
     state.setdefault("snippet", ha_proxy.snippet(current))
     state["restart_pending"] = config.restart_pending()
+    if state["restart_pending"] and state["status"] == "configured":
+        if _proxy_live():
+            config.clear_restart_needed()
+            state["restart_pending"] = False
     return state
 
 
@@ -138,22 +190,28 @@ def _exposed_addresses() -> set[str]:
     return exposed
 
 
+def _address_key(url: str) -> str:
+    """``host:port`` of an address, so http:// and tcp:// compare equal."""
+    return re.sub(r"^[a-z][a-z0-9+.-]*://", "", str(url).strip().rstrip("/"))
+
+
 _WEBUI_PORT_RE = re.compile(r"\[PORT:(\d+)\]")
 _WEBUI_LITERAL_PORT_RE = re.compile(r"^[a-z]+://[^/:]+:(\d+)", re.IGNORECASE)
 
 
-def _web_port(info: dict) -> int | None:
-    """Container-side web port, chosen like hle-client's HomeAssistantProvider.
+def _web_port(info: dict) -> tuple[int | None, bool]:
+    """Container-side port and whether it came from the ``network`` fallback.
 
-    The ``webui`` template's ``[PORT:n]`` first, then the first TCP key of
-    ``network``, then ``ingress_port`` last: many add-ons accept their ingress
-    port only from the Supervisor's ingress proxy.
+    Chosen like hle-client's HomeAssistantProvider: the ``webui`` template's
+    ``[PORT:n]`` first, then the first TCP key of ``network``, then
+    ``ingress_port`` last: many add-ons accept their ingress port only from the
+    Supervisor's ingress proxy.
     """
     webui = info.get("webui")
     if isinstance(webui, str) and webui:
         match = _WEBUI_PORT_RE.search(webui) or _WEBUI_LITERAL_PORT_RE.match(webui)
         if match:
-            return int(match.group(1))
+            return int(match.group(1)), False
     network = info.get("network")
     if isinstance(network, dict):
         for key in network:
@@ -161,19 +219,20 @@ def _web_port(info: dict) -> int | None:
             if proto and proto.lower() != "tcp":
                 continue
             if port.isdigit():
-                return int(port)
+                return int(port), True
     ingress_port = info.get("ingress_port")
     if (
         info.get("ingress")
         and isinstance(ingress_port, int)
         and not isinstance(ingress_port, bool)
     ):
-        return ingress_port
-    return None
+        return ingress_port, False
+    return None, False
 
 
 def _reachable_addons() -> list[dict]:
     exposed = _exposed_addresses()
+    exposed_keys = {_address_key(url) for url in exposed}
     reachable: list[dict] = []
     self_slug = hassio.self_slug()
     for addon in hassio.list_addons():
@@ -187,17 +246,18 @@ def _reachable_addons() -> list[dict]:
         except hassio.HassioError:
             # One add-on whose info fails must not hide the rest.
             continue
-        port = _web_port(info)
+        port, from_network = _web_port(info)
         if port is None:
             continue
         host = str(info.get("hostname") or slug.replace("_", "-"))
-        address = f"http://{host}:{port}"
+        scheme = "tcp" if from_network and port in NON_HTTP_PORTS else "http"
+        address = f"{scheme}://{host}:{port}"
         reachable.append(
             {
                 "slug": slug,
                 "name": addon.get("name") or slug,
                 "address": address,
-                "exposed": address.rstrip("/") in exposed or slug in exposed,
+                "exposed": _address_key(address) in exposed_keys or slug in exposed,
             }
         )
     return reachable
@@ -208,6 +268,29 @@ def _index_html() -> str:
         return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     except OSError:
         return "<!doctype html><title>HLE</title><p>Panel assets are missing.</p>"
+
+
+async def _live_stats() -> dict:
+    """Proxy one request to the agent's stats socket.
+
+    ``{"available": false}`` when there is no socket (an older client, or the
+    agent is not running); otherwise the agent's JSON plus ``available: true``.
+    """
+    try:
+        transport = httpx.AsyncHTTPTransport(uds=str(config.STATS_SOCKET))
+        async with httpx.AsyncClient(
+            transport=transport, timeout=LIVE_TIMEOUT
+        ) as client:
+            response = await client.get("http://hle-agent/stats")
+        if response.status_code != 200:
+            return {"available": False}
+        data = response.json()
+    except Exception:
+        return {"available": False}
+    if not isinstance(data, dict):
+        return {"available": False}
+    data["available"] = True
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +313,7 @@ async def api_state():
         "option_token": bool(config.option_token()),
         "agent": agent,
         "proxy": proxy,
-        "version": config.ADDON_VERSION,
+        "version": await asyncio.to_thread(config.addon_version),
         "ha_address": HA_ENDPOINT,
     }
 
@@ -316,6 +399,11 @@ async def api_addons():
     except hassio.HassioError as exc:
         raise HTTPException(status_code=503, detail=f"Supervisor unreachable: {exc}")
     return {"addons": addons}
+
+
+@app.get("/api/live")
+async def api_live():
+    return await _live_stats()
 
 
 # ---------------------------------------------------------------------------

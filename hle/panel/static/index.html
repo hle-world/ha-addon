@@ -67,10 +67,16 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px 18px; margin-bottom: 14px; }
   .grid .label { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
   .grid .value { font-weight: 500; overflow-wrap: anywhere; }
-  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--border); white-space: nowrap; }
   .pill.ok { color: var(--accent); border-color: var(--accent); }
   .pill.warn { color: var(--warn); border-color: var(--warn); }
   .pill.bad { color: var(--danger); border-color: var(--danger); }
+  .live { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin: -4px 0 14px; font-size: 13px; }
+  .live .label { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+  .live .hidden { display: none; }
+  .spark { width: 60px; height: 18px; }
+  .spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+  .spark.dim polyline { stroke: var(--dim); }
   pre {
     background: var(--bg);
     border: 1px solid var(--border);
@@ -121,6 +127,17 @@
       <div><div class="label">Last connected</div><div class="value" id="agent-last">—</div></div>
       <div><div class="label">Token</div><div class="value" id="agent-token">—</div></div>
     </div>
+    <div id="live" class="live hidden">
+      <span class="label">Live</span>
+      <span id="live-requests">—</span>
+      <span id="live-download">—</span>
+      <span id="live-upload">—</span>
+      <span id="live-errors" class="hidden">—</span>
+      <span id="live-ws">—</span>
+      <span id="live-firepuncher">—</span>
+      <svg class="spark" id="spark-requests" viewBox="0 0 60 18" preserveAspectRatio="none" role="img" aria-label="Requests per second"><title>Requests per second</title><polyline points=""></polyline></svg>
+      <svg class="spark dim" id="spark-download" viewBox="0 0 60 18" preserveAspectRatio="none" role="img" aria-label="Download rate"><title>Download rate</title><polyline points=""></polyline></svg>
+    </div>
     <div class="row">
       <button id="restart-agent">Restart agent</button>
       <button id="disconnect" class="danger hidden">Disconnect</button>
@@ -137,7 +154,7 @@
 
   <section id="addons">
     <h2>On this Home Assistant</h2>
-    <p class="dim">Add-ons the agent can reach. Add each one from the agent's Discovered tab.</p>
+    <p class="dim">Add-ons the agent can reach. Use <strong>Expose</strong> to add one from the agent's Discovered tab.</p>
     <div id="addons-body" class="dim">Loading…</div>
   </section>
 </main>
@@ -145,8 +162,15 @@
 "use strict";
 
 var API_DASHBOARD = "https://hle.world/dashboard/connections/agents";
-var API_DISCOVERED = "https://hle.world/dashboard/discovered";
 var HA_ENDPOINT = "http://homeassistant.local.hass.io:8123";
+var LIVE_INTERVAL = 2000;
+var SPARK_POINTS = 60;
+
+var panelState = null;
+var liveInfo = null;
+var liveTimer = null;
+var livePrevious = null;
+var liveSeries = { requests: [], download: [] };
 
 function el(id) { return document.getElementById(id); }
 
@@ -186,6 +210,7 @@ function renderConnect(state) {
 }
 
 function renderStatus(state) {
+  panelState = state;
   var agent = state.agent || {};
   text("agent-state", agent.status || "stopped");
   var pill = el("agent-state");
@@ -195,11 +220,31 @@ function renderStatus(state) {
   label.textContent = agent.status || "stopped";
   pill.textContent = "";
   pill.appendChild(label);
-  text("agent-name", agent.agent_name || agent.name);
-  text("agent-version", agent.version);
+  renderIdentity(agent);
   text("agent-endpoints", agent.endpoints_count !== undefined ? agent.endpoints_count : (Array.isArray(agent.endpoints) ? agent.endpoints.length : agent.endpoints));
-  text("agent-last", agent.last_connected || agent.last_connected_at);
   text("agent-token", state.token_set ? state.token_masked : "not set");
+}
+
+function formatTimestamp(value) {
+  if (!value) { return null; }
+  var date = new Date(value);
+  if (isNaN(date.getTime())) { return String(value); }
+  return date.toLocaleString();
+}
+
+function renderIdentity(agent) {
+  var info = liveInfo || {};
+  var publicId = info.public_id || agent.public_id;
+  var node = el("agent-name");
+  if (publicId) {
+    node.textContent = String(publicId).slice(0, 8);
+    node.title = String(publicId);
+  } else {
+    node.textContent = "—";
+    node.removeAttribute("title");
+  }
+  text("agent-version", info.version || agent.version);
+  text("agent-last", formatTimestamp(info.connected_since || agent.last_connected || agent.last_connected_at));
 }
 
 function snippetBlock(snippet) {
@@ -276,6 +321,152 @@ function showHaError(error) {
   body.appendChild(node);
 }
 
+function exposeURL(publicId, slug) {
+  if (!publicId || !slug) { return API_DASHBOARD; }
+  return API_DASHBOARD + "/by-public-id/" + encodeURIComponent(publicId) +
+    "?tab=discovered&expose=" + encodeURIComponent(slug);
+}
+
+function counter(data, names) {
+  for (var i = 0; i < names.length; i++) {
+    var value = data[names[i]];
+    if (typeof value === "number" && isFinite(value)) { return value; }
+  }
+  return 0;
+}
+
+function sampleLive(data) {
+  return {
+    at: Date.now(),
+    requests: counter(data, ["requests_total", "requests", "requests_count"]),
+    bytesOut: counter(data, ["bytes_out", "bytes_sent"]),
+    bytesIn: counter(data, ["bytes_in", "bytes_received"]),
+    errors: counter(data, ["errors_5xx", "responses_5xx", "http_5xx"]),
+    ws: counter(data, ["ws_streams", "active_ws_streams", "websocket_streams"]),
+    firepuncher: counter(data, ["firepuncher_streams", "active_firepuncher_streams"])
+  };
+}
+
+function formatBytesPerSecond(value) {
+  if (value >= 1024 * 1024) { return (value / (1024 * 1024)).toFixed(1) + " MB/s"; }
+  if (value >= 1024) { return (value / 1024).toFixed(1) + " KB/s"; }
+  return value.toFixed(0) + " B/s";
+}
+
+function sparkPoints(series) {
+  var max = 0;
+  var i;
+  for (i = 0; i < series.length; i++) {
+    if (series[i] > max) { max = series[i]; }
+  }
+  if (max <= 0) { max = 1; }
+  var step = 60 / (SPARK_POINTS - 1);
+  var offset = SPARK_POINTS - series.length;
+  var points = [];
+  for (i = 0; i < series.length; i++) {
+    var x = (offset + i) * step;
+    var y = 17 - (series[i] / max) * 15;
+    points.push(x.toFixed(1) + "," + y.toFixed(1));
+  }
+  return points.join(" ");
+}
+
+function pushSpark(name, value) {
+  var series = liveSeries[name];
+  series.push(value);
+  if (series.length > SPARK_POINTS) { series.shift(); }
+  el("spark-" + name).querySelector("polyline").setAttribute("points", sparkPoints(series));
+}
+
+function renderLive(rates, sample) {
+  if (!rates) {
+    text("live-requests", null);
+    text("live-download", null);
+    text("live-upload", null);
+    el("live-errors").classList.add("hidden");
+    text("live-ws", null);
+    text("live-firepuncher", null);
+    return;
+  }
+  text("live-requests", rates.requests.toFixed(1) + " req/s");
+  text("live-download", formatBytesPerSecond(rates.download));
+  text("live-upload", formatBytesPerSecond(rates.upload));
+  if (rates.errors > 0) {
+    text("live-errors", rates.errors.toFixed(1) + " 5xx/s");
+    el("live-errors").classList.remove("hidden");
+  } else {
+    el("live-errors").classList.add("hidden");
+  }
+  text("live-ws", sample.ws + " ws");
+  text("live-firepuncher", sample.firepuncher + " firepuncher");
+}
+
+function applyLive(data) {
+  if (!data || !data.available) {
+    el("live").classList.add("hidden");
+    livePrevious = null;
+    if (liveInfo) {
+      liveInfo = null;
+      if (panelState) { renderIdentity(panelState.agent || {}); }
+    }
+    return;
+  }
+  el("live").classList.remove("hidden");
+  liveInfo = data;
+  if (panelState) { renderIdentity(panelState.agent || {}); }
+  var sample = sampleLive(data);
+  if (livePrevious === null) {
+    livePrevious = sample;
+    renderLive(null, sample);
+    return;
+  }
+  var seconds = (sample.at - livePrevious.at) / 1000;
+  var restarted = sample.requests < livePrevious.requests ||
+    sample.bytesOut < livePrevious.bytesOut ||
+    sample.bytesIn < livePrevious.bytesIn ||
+    sample.errors < livePrevious.errors;
+  if (restarted || seconds <= 0) {
+    livePrevious = sample;
+    renderLive(null, sample);
+    return;
+  }
+  var rates = {
+    requests: (sample.requests - livePrevious.requests) / seconds,
+    download: (sample.bytesOut - livePrevious.bytesOut) / seconds,
+    upload: (sample.bytesIn - livePrevious.bytesIn) / seconds,
+    errors: (sample.errors - livePrevious.errors) / seconds
+  };
+  livePrevious = sample;
+  pushSpark("requests", rates.requests);
+  pushSpark("download", rates.download);
+  renderLive(rates, sample);
+}
+
+function pollLive() {
+  if (document.visibilityState !== "visible") {
+    stopLive();
+    return;
+  }
+  api("api/live").then(applyLive).catch(function () {
+    el("live").classList.add("hidden");
+    livePrevious = null;
+  });
+}
+
+function startLive() {
+  if (liveTimer !== null || document.visibilityState !== "visible") { return; }
+  pollLive();
+  liveTimer = window.setInterval(pollLive, LIVE_INTERVAL);
+}
+
+function stopLive() {
+  if (liveTimer !== null) {
+    window.clearInterval(liveTimer);
+    liveTimer = null;
+  }
+  livePrevious = null;
+}
+
 function renderAddons(data) {
   var body = el("addons-body");
   body.textContent = "";
@@ -286,6 +477,8 @@ function renderAddons(data) {
     return;
   }
   body.className = "";
+  var agent = (panelState && panelState.agent) || {};
+  var publicId = (liveInfo && liveInfo.public_id) || agent.public_id;
   var table = document.createElement("table");
   var head = document.createElement("tr");
   head.innerHTML = "<th>Add-on</th><th>Address</th><th>Status</th><th></th>";
@@ -303,10 +496,10 @@ function renderAddons(data) {
     status.appendChild(pill);
     var link = document.createElement("td");
     var anchor = document.createElement("a");
-    anchor.href = API_DISCOVERED;
+    anchor.href = exposeURL(publicId, addon.slug);
     anchor.target = "_blank";
     anchor.rel = "noopener";
-    anchor.textContent = "Discover";
+    anchor.textContent = addon.exposed ? "Open" : "Expose";
     link.appendChild(anchor);
     row.appendChild(name);
     row.appendChild(address);
@@ -367,8 +560,13 @@ document.addEventListener("keydown", function (event) {
   }
 });
 
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "visible") { startLive(); } else { stopLive(); }
+});
+
 refresh();
 window.setInterval(refresh, 5000);
+startLive();
 </script>
 </body>
 </html>

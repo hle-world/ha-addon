@@ -11,9 +11,12 @@ import os
 import re
 import subprocess
 import threading
+from datetime import datetime, timezone
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from . import config
 from . import logs
 
 DEFAULT_COMMAND: tuple[str, ...] = ("hle", "agent", "run")
@@ -26,6 +29,14 @@ _REGISTRATION_RE = re.compile(
     r"Agent registered: public_id=(?P<public_id>\S+) endpoints=(?P<endpoints>\d+)"
 )
 _NOT_READY_PREFIX = "not ready: "
+
+
+def client_version() -> str | None:
+    """The installed ``hle-client`` version, or None when it is not installed."""
+    try:
+        return metadata.version("hle-client")
+    except metadata.PackageNotFoundError:
+        return None
 
 
 class AgentSupervisor:
@@ -61,6 +72,8 @@ class AgentSupervisor:
         self._token = ""
         self._restart_now = False
         self._spawns = 0
+        self._connected = False
+        self._last_connected: str | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -133,11 +146,22 @@ class AgentSupervisor:
 
     def status(self) -> dict:
         """Return the agent's status, from `hle agent status --ready`."""
+        version = client_version()
         if not self.running:
-            return {"status": "stopped", "running": False}
+            with self._lock:
+                last_connected = self._last_connected
+            return {
+                "status": "stopped",
+                "running": False,
+                "version": version,
+                "last_connected": last_connected,
+            }
         data = self._read_status()
         data.update(self._read_registration())
         data["running"] = True
+        data["version"] = version
+        with self._lock:
+            data["last_connected"] = self._last_connected
         return data
 
     # -- internals ---------------------------------------------------------
@@ -162,6 +186,7 @@ class AgentSupervisor:
             with self._lock:
                 if self._process is process:
                     self._process = None
+                self._connected = False
             if self._stopped.is_set():
                 break
             with self._lock:
@@ -179,6 +204,7 @@ class AgentSupervisor:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             env = dict(os.environ)
             env["HLE_AGENT_TOKEN"] = token
+            env["HLE_AGENT_STATS_SOCKET"] = str(config.STATS_SOCKET)
             handle = open(self.log_path, "ab")
             self._spawns += 1
         try:
@@ -228,13 +254,23 @@ class AgentSupervisor:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):
+            self._note_connection(False)
             return {"status": "running"}
         if completed.returncode == 0:
+            self._note_connection(True)
             return {"status": "connected"}
+        self._note_connection(False)
         reason = completed.stderr.strip()
         if reason.startswith(_NOT_READY_PREFIX):
             reason = reason[len(_NOT_READY_PREFIX) :].strip()
         return {"status": "reconnecting", "reason": reason}
+
+    def _note_connection(self, connected: bool) -> None:
+        """Record the first time we see ``connected`` after a broken state."""
+        with self._lock:
+            if connected and not self._connected:
+                self._last_connected = datetime.now(timezone.utc).isoformat()
+            self._connected = connected
 
     def _read_registration(self) -> dict:
         """Return ``public_id`` and ``endpoints`` from the last registration line."""

@@ -1,7 +1,8 @@
 name: Sync release with hle-client
 
-# Triggered automatically by hle-client's publish workflow via repository_dispatch,
-# or manually via workflow_dispatch for testing.
+# Triggered automatically by hle-webapp's build workflow via repository_dispatch
+# (`webapp-release`, sent after every hle-client release once the client is
+# installable from PyPI), or manually via workflow_dispatch for testing.
 #
 # Creates a PR on main that bumps the Dockerfile pin only. The config.yaml version
 # is bumped by the build workflow AFTER the Docker image is confirmed pushed —
@@ -9,7 +10,7 @@ name: Sync release with hle-client
 
 on:
   repository_dispatch:
-    types: [hle-client-release]
+    types: [hle-client-release, webapp-release]
   workflow_dispatch:
     inputs:
       version:
@@ -33,7 +34,10 @@ jobs:
           # Never interpolate a dispatch/workflow input straight into a run:
           # a value like `1"; id; #` would execute as shell. Pass it through env
           # and validate it against CalVer before it reaches git, sed or gh.
-          RAW_VERSION: ${{ github.event.client_payload.version || github.event.inputs.version }}
+          #
+          # hle_client_version first: for `webapp-release`, `version` is the
+          # webapp version, not the client version we pin here.
+          RAW_VERSION: ${{ github.event.client_payload.hle_client_version || github.event.client_payload.version || github.event.inputs.version }}
         run: |
           VERSION="${RAW_VERSION#v}"
           if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]{4}\.[0-9]{1,3}(\.[0-9]{1,3})?$'; then
@@ -42,7 +46,29 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Skip if already synced
+        id: dup
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          # Duplicate dispatches (webapp-release also fires for non-client
+          # releases) must be harmless: there is nothing to do when the pin
+          # already matches, or when a previous run already pushed the branch.
+          PIN=$(grep -oE 'hle-client==[0-9][0-9.]*' hle/Dockerfile | head -1 | sed 's/hle-client==//')
+          if [ "$PIN" = "$VERSION" ]; then
+            echo "::notice::hle/Dockerfile already pins hle-client==${VERSION}; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "sync/hle-client-v${VERSION}" >/dev/null 2>&1; then
+            echo "::notice::branch sync/hle-client-v${VERSION} already exists; nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
       - name: Create branch
+        if: steps.dup.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -51,6 +77,7 @@ jobs:
           git checkout -b "sync/hle-client-v${VERSION}"
 
       - name: Bump Dockerfile pin
+        if: steps.dup.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -60,6 +87,7 @@ jobs:
           sed -i "s/hle-client==[0-9][0-9.]*/hle-client==${VERSION}/" hle/Dockerfile
 
       - name: Commit
+        if: steps.dup.outputs.skip != 'true'
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -67,7 +95,11 @@ jobs:
           git commit -m "Sync to hle-client v${VERSION}"
           git push origin "sync/hle-client-v${VERSION}"
 
-      - name: Open PR and enable auto-merge
+      - name: Open PR and merge
+        if: steps.dup.outputs.skip != 'true'
+        # Bounds the `gh pr checks --watch` below (the PR's checks are awaited
+        # there, after auto-merge turns out to be unavailable).
+        timeout-minutes: 30
         env:
           # Use HLE_PAT so the opened PR triggers test.yml on pull_request.
           # PRs created via GITHUB_TOKEN do not fire downstream workflows.
@@ -81,7 +113,7 @@ jobs:
             --body "$(cat <<BODY
           ## hle-client v${VERSION} released
 
-          Auto-merge enabled — this PR will merge when required CI checks pass.
+          Merged automatically once CI checks pass.
           The post-release smoke test is the safety net
           for cross-repo protocol skew.
 
@@ -96,6 +128,18 @@ jobs:
           BODY
           )")
           echo "Opened: ${PR_URL}"
-          # Requires "Allow auto-merge" enabled in repo settings.
-          gh pr merge "${PR_URL}" --auto --squash || \
-            echo "::warning::Could not enable auto-merge (check repo settings)"
+          # Preferred path: GitHub auto-merge. On a branch with no required
+          # status checks the PR is already "clean", so this fails — fall back
+          # to merging here once the checks have passed.
+          if gh pr merge "${PR_URL}" --auto --squash; then
+            exit 0
+          fi
+          echo "::notice::auto-merge unavailable; waiting for checks, then merging"
+          # Give the PR's checks time to register before watching them.
+          sleep 30
+          if gh pr checks "${PR_URL}" --watch --fail-fast --interval 20; then
+            gh pr merge "${PR_URL}" --squash --delete-branch
+          else
+            echo "::error::checks failed for ${PR_URL}; not merging"
+            exit 1
+          fi
